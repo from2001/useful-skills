@@ -209,6 +209,9 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
+# Claude Code local project cache (machine-local path/UUID mapping)
+cache/
+
 # Others
 .DS_Store
 Thumbs.db

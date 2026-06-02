@@ -28,6 +28,23 @@ issues in priority order.
 
 ## Workflow
 
+### 0. Determine the run mode (do NOT ask up front)
+
+Do **not** ask the user anything before running the review. Instead, infer the
+intent from the invocation:
+
+- **Fix mode** -- the user explicitly asked to fix, e.g. a `--fix` argument, or
+  wording like "review and fix", "修正して", "fix them", "apply fixes".
+- **Explicit review-only mode** -- the user explicitly asked NOT to fix, e.g.
+  "just review", "review only", "don't fix", "レビューだけ".
+- **Default review-only mode (DEFAULT)** -- a bare invocation, or any wording
+  with no explicit fix/no-fix instruction. Never modify files unless the user
+  confirms later (see step 5).
+
+Remember which mode was inferred and honor it in step 5. The decision about
+whether to apply fixes happens **after** the review results are shown, when the
+user has real findings to look at -- not before.
+
 ### 1. Parse the skill list
 
 Extract skill names from the user's message or arguments.
@@ -440,7 +457,27 @@ replacement code here
 
 ### 5. Fix validated issues
 
-Apply fixes for findings that meet ALL criteria:
+**Mode gate** -- decide whether to apply fixes, in this order:
+
+1. **No fixable findings?** If nothing meets the fix criteria below, stop here.
+   Do **not** ask anything. Report the overall review assessment from step 4
+   verbatim (do **not** override it with PASS) and note that there are no
+   auto-fixable findings. Only report PASS when there are no findings at all or
+   only P3 findings.
+2. **Fix mode (explicit intent from step 0)?** Proceed to apply fixes without
+   asking.
+3. **Explicit review-only mode (explicit intent from step 0)?** The user asked
+   not to fix. Stop here without modifying files and without prompting -- honor
+   the explicit intent. Note that they can re-run with `--fix` (or say "修正して")
+   to apply fixes later.
+4. **Default review-only mode?** There are fixable findings but the user gave no
+   explicit fix/no-fix instruction. Now that the Review Summary Table is on
+   screen, ask with the `AskUserQuestion` tool whether to apply the fixes:
+   - **Apply fixes** -- continue with the fix steps below.
+   - **Review only** -- stop without modifying files. Note that the user can
+     re-run with `--fix` (or say "修正して") to apply them later.
+
+Once cleared by the gate, apply fixes for findings that meet ALL criteria:
 
 1. Priority is P0, P1, or P2 (skip P3).
 2. Consensus >= 50% of reviewers (e.g., 2/4 or higher).
