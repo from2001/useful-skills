@@ -7,12 +7,14 @@ description: >-
   levels and confidence scoring, then fixes validated issues in priority order.
   Each model uses prompts tailored to its strengths (Codex: native /codex:review
   plugin with structured output, Claude: built-in /review command, Copilot:
-  security-focused + false-positive filtering).
+  security-focused + false-positive filtering, Antigravity/agy (Gemini):
+  large-context cross-file and architectural analysis).
   Use when the user asks to review code with multiple LLMs/skills, requests
   multi-model code review, says "review with multiple LLMs", or lists several
   review skills to run together.
   Example invocations:
   - "Review this branch with review-netsync, github-copilot, codex:review"
+  - "Review with codex, claude, copilot, and agy"
   - "Run code review using all available LLM skills"
   - "Use multiple models to review and fix the current diff"
 ---
@@ -38,14 +40,19 @@ whose name or description suggests code review capability. Common candidates:
 - `review` (Claude Code built-in review)
 - `github-copilot` (GPT-based review)
 - `codex:review` (OpenAI Codex native review plugin)
+- `agy` (Antigravity CLI, Gemini-based review — a raw CLI, not a Skill)
 
-**Always-include skills**: The following skills are known to be installed via
-external plugins and may NOT appear in the system-reminder skill list. Always
-include them in the candidate list regardless of whether they are visible in
-the current session's skill list:
+**Always-include candidates**: The following are known to be installed via
+external plugins/CLIs and may NOT appear in the system-reminder skill list.
+Always include them in the candidate list regardless of whether they are
+visible in the current session's skill list:
 
 - `review` (Claude Code built-in review)
 - `codex:review` (OpenAI Codex native review plugin, installed via codex plugin)
+- `agy` (Antigravity CLI). Unlike the others, `agy` is not a Claude skill — it
+  is a standalone command-line binary. Include it as a candidate only when the
+  `agy` binary is on PATH. Verify with `command -v agy` (or `agy --version`); if
+  it is not installed, silently drop it from the candidate list.
 
 Present the detected list to the user and proceed. If no review-capable skills
 are found, inform the user and stop.
@@ -53,9 +60,12 @@ are found, inform the user and stop.
 **If skill names are provided**, use those directly.
 
 Verify each skill exists in the current session's available skills list.
-For skills in the always-include list above, skip this verification and
-assume they are available. For any other skill that does not exist, report
-it to the user immediately and continue with the remaining skills.
+For the always-include **Skill** entries (`review`, `codex:review`), skip this
+verification and assume they are available. The always-include **CLI** entry
+`agy` is the exception: it is never assumed available — always confirm it with
+`command -v agy` first (even when the user names it explicitly), and silently
+drop it if that check fails. For any other skill that does not exist, report it
+to the user immediately and continue with the remaining skills.
 
 ### 2. Launch parallel review agents
 
@@ -64,6 +74,9 @@ For each valid skill, spawn a background Agent (run_in_background: true) that:
 1. Invokes the Skill tool with the target skill name.
 2. Passes the **model-specific review prompt** (see below) as args.
 3. Returns the full review output in the model's native format.
+
+For `agy` (Antigravity CLI), the background Agent does NOT use the Skill tool —
+it runs the `agy` binary via Bash (see section 2f).
 
 Launch ALL agents in a single message to maximize parallelism.
 
@@ -215,6 +228,103 @@ For each issue found, provide:
 End with an overall assessment: PASS, NEEDS_FIXES, or CRITICAL.
 ````
 
+#### 2f. Prompt for `agy` (Antigravity CLI, Gemini-based review)
+
+`agy` is the Antigravity CLI — a standalone command-line binary backed by
+Gemini models. It is **not** a Claude skill, so the background Agent invokes it
+via Bash instead of the Skill tool.
+
+Optimized for Gemini's strengths: a very large context window and strong
+whole-repository, cross-file, and architectural reasoning. The prompt asks it to
+look beyond the diff hunks at how the changes interact with the surrounding
+codebase, while still emitting structured, severity-tagged findings.
+
+**Invocation** — the background Agent runs (from the repository root):
+
+```bash
+agy --sandbox --dangerously-skip-permissions --print-timeout 10m \
+  -p "$AGY_REVIEW_PROMPT" < /dev/null
+```
+
+Notes:
+- `-p`/`--print` runs a single prompt non-interactively and prints the response;
+  this is what makes `agy` usable from a background Agent.
+- `< /dev/null` redirects stdin so the run can never block. `agy` is a TUI at its
+  core; without this redirect, first-run onboarding, a login prompt, or any
+  unexpected interactive query makes it hang indefinitely inside the background
+  Agent. Always include it.
+- `--sandbox` is the **default** safety boundary: it confines `agy` to the
+  workspace so a prompt injection embedded in the diff, or a malicious repo file,
+  cannot drive it into file writes, command execution, or data exfiltration. The
+  prompt's "do not modify any files" line is a *soft instruction*, **not** an
+  enforcement boundary — never rely on it alone.
+- `--dangerously-skip-permissions` only suppresses per-tool approval prompts so
+  the autonomous run does not block; it must always be paired with `--sandbox`,
+  and used only on **trusted repositories**. If the user has not authorized
+  `--dangerously-skip-permissions`, do **not** attempt to run `agy` interactively
+  (impossible inside a background Agent) — drop `agy` from the run, exclude it
+  from consensus counting, and continue with the remaining reviewers.
+- Capture stdout; that printed response is the review output to normalize.
+- The whole command should run inside the spawned background Agent so it executes
+  in parallel with the other reviewers.
+
+Pass this as `$AGY_REVIEW_PROMPT` (substitute `{branch_name}` / `{base_branch}`):
+
+````
+You are a senior software architect reviewing the code changes on the
+{branch_name} branch compared to {base_branch}. To see the changes, run
+`git diff {base_branch}` (two-dot — this includes committed, staged, AND
+unstaged working-tree changes). Do NOT use the three-dot
+`git diff {base_branch}...{branch_name}` form: it diffs only committed history
+and silently misses uncommitted local changes, which is the common pre-commit
+review case. Also check `git status --short`, then read the surrounding files
+for full context.
+
+Do NOT modify, stage, or commit any files. This is a read-only review.
+
+## Review Focus Areas (play to whole-codebase reasoning)
+
+### 1. Cross-file & architectural correctness (PRIMARY)
+- How the changed code interacts with callers, callees, and shared state
+  elsewhere in the repository
+- Broken or inconsistent contracts/interfaces across modules
+- Architectural drift: violations of existing patterns, layering, or
+  abstractions used in the rest of the codebase
+- Concurrency / lifecycle / ordering issues that span multiple files
+
+### 2. Correctness & logic
+- Bugs, logic errors, off-by-one, incorrect edge-case handling
+- Error handling and failure modes
+
+### 3. Security
+- Input validation, injection, authn/authz, secrets, data exposure
+
+### 4. Maintainability & consistency
+- Naming, duplication, and consistency with surrounding conventions
+
+## Confidence-Based Filtering
+- Only report findings with confidence >= 0.7 (HIGH CONFIDENCE).
+- For findings with confidence 0.5-0.7, include but mark as "low confidence."
+- Below 0.5, do not report. Minimize false positives.
+
+## Scope
+Focus ONLY on issues newly introduced or affected by this branch. Do not flag
+pre-existing issues unrelated to the change.
+
+## Output Format
+Organize findings by severity tier. For each finding provide: File, Line,
+Description, Confidence (0.0-1.0), and a Suggested fix (code if possible).
+
+### CRITICAL (fix immediately)
+### HIGH PRIORITY
+### MEDIUM
+### LOW (informational)
+
+### SUMMARY
+- Overall assessment: PASS | NEEDS_FIXES | CRITICAL
+- Total findings with confidence breakdown
+````
+
 ### 3. Normalize and aggregate results
 
 After all agents complete, normalize each model's native output format into a
@@ -248,23 +358,27 @@ structure before aggregation:
 
 **Normalization rules per model:**
 
-| Source field | Codex (codex:review) | Copilot/GPT | Claude (/review) | Free-text |
-|---|---|---|---|---|
-| priority | `severity`: critical→0, high→1, medium→2, low→3 | CRITICAL→0, HIGH→1, MEDIUM→2, LOW→3 | keyword match (same as free-text) | keyword match |
-| confidence | `confidence` directly | `Confidence` field directly | default 0.85 | `consensus_count / total` |
-| file | `file` directly | `File` field | regex for file paths | regex for file paths |
-| line_start/end | `line_start`/`line_end` directly | `Line` field | regex for `:NN` patterns | regex for `:NN` patterns |
-| overall | `verdict`: approve→PASS, needs-attention→NEEDS_FIXES | `SUMMARY` section → map | heuristic | heuristic |
-| suggestion | `recommendation` field | `Suggested fix` field | regex for code blocks | regex for code blocks |
-| category | infer from title/body keywords | section header → map | keyword match | keyword match |
+| Source field | Codex (codex:review) | Copilot/GPT | agy (Gemini) | Claude (/review) | Free-text |
+|---|---|---|---|---|---|
+| priority | `severity`: critical→0, high→1, medium→2, low→3 | CRITICAL→0, HIGH→1, MEDIUM→2, LOW→3 | tier header: CRITICAL→0, HIGH→1, MEDIUM→2, LOW→3 | keyword match (same as free-text) | keyword match |
+| confidence | `confidence` directly | `Confidence` field directly | `Confidence` field directly | default 0.85 | `consensus_count / total` |
+| file | `file` directly | `File` field | `File` field | regex for file paths | regex for file paths |
+| line_start/end | `line_start`/`line_end` directly | `Line` field | `Line` field | regex for `:NN` patterns | regex for `:NN` patterns |
+| overall | `verdict`: approve→PASS, needs-attention→NEEDS_FIXES | `SUMMARY` section → map | `SUMMARY` section → map | heuristic | heuristic |
+| suggestion | `recommendation` field | `Suggested fix` field | `Suggested fix` field | regex for code blocks | regex for code blocks |
+| category | infer from title/body keywords | section header → map | infer from description keywords | keyword match | keyword match |
 
 **Category mapping:**
 - Copilot's "Security" section → `security`
 - Copilot's "Code Quality" section → `correctness` or `maintainability`
+- agy (Gemini): infer from the description — "Cross-file & architectural"
+  findings → `modularity` or `api_contract`; otherwise map by keyword
+  (correctness/security/performance/maintainability)
 
 **Suggestion mapping:**
 - Codex (`codex:review`): use `recommendation` field as the suggestion
 - Copilot/GPT: extract from `Suggested fix` field
+- agy (Gemini): extract from the `Suggested fix` field
 
 #### 3b. Deduplicate by root cause
 
@@ -404,3 +518,8 @@ Japanese example:
 - **No issues found**: Report that all reviewers found no issues. Do not fabricate findings.
 - **No fixable issues**: If all issues are P3, lack consensus, or have confidence < 0.7,
   display the review table but skip the fix phase. Inform the user.
+- **`agy` not installed**: If the `agy` binary is not on PATH (`command -v agy` fails),
+  silently drop it from the candidate list — do not treat it as an error.
+- **`agy` permission denied**: If running `agy --dangerously-skip-permissions` is blocked
+  (the user has not authorized that flag), report it, exclude `agy` from consensus
+  counting (reduce the denominator), and continue with the remaining reviewers.
