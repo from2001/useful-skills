@@ -259,7 +259,7 @@ codebase, while still emitting structured, severity-tagged findings.
 **Invocation** — the background Agent runs (from the repository root):
 
 ```bash
-agy --sandbox --dangerously-skip-permissions --print-timeout 10m \
+agy --sandbox --dangerously-skip-permissions --print-timeout 30m \
   -p "$AGY_REVIEW_PROMPT" < /dev/null
 ```
 
