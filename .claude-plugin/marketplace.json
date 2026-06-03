@@ -33,7 +33,7 @@
     {
       "name": "review-and-fix-with-multiple-llm",
       "description": "Multi-LLM code review and auto-fix. Runs multiple review skills/CLIs in parallel (Codex, Claude, Copilot, Antigravity/agy), normalizes outputs, aggregates findings by consensus with priority levels and confidence scoring, then fixes validated issues.",
-      "version": "1.5.0",
+      "version": "1.5.1",
       "source": "./",
       "skills": ["./.claude/skills/review-and-fix-with-multiple-llm"],
       "category": "developer-tools"
